@@ -217,3 +217,19 @@
 - **回归用例**：`tests/test_keywords.py::test_napier_t38_automobile_not_geimori`（Napier T38 不算提及；正常 T38 磨豆机帖仍算提及）。
 - **验证**：全量测试 108 passed；11-04 报告 payload 重算：geimori 提及 1 → 0，今日 HTML 已修正重渲染。
 - **版本**：v0.3.2
+
+---
+
+## RGI-018：新增 Monid 免费 Reddit API 数据源后端（2026-12-13）
+
+- **背景**：服务器数据中心 IP 对 Reddit 公开 JSON 端点长期 403；RSS 可用但缺失 score/num_comments 热度字段。Monid（monid.ai）提供免费 Reddit 读接口（/free/reddit/*，50次/时、200次/天），返回含 score/commentCount。
+- **实现**：
+  - 新增 `collector/monid_fetcher.py`：`MonidRedditFetcher`，POST https://api.monid.ai/v1/run（Bearer key），实现 `fetch_new_posts`（/free/reddit/subreddit-posts，≤25帖）、`search_posts`（/free/reddit/search，≤10帖）、`fetch_comments`（/free/reddit/comments，≤25条）；`_normalize_post` 兼容字段命名（id/t3_、title/postTitle、selftext/content、score/upvotes、num_comments/commentCount、permalink/url、created_utc/createdAt）。
+  - `collector/reddit_fetcher.py::build_fetcher_from_env`：配置 `REDDIT_MONID_API_KEY` 时返回 Monid 后端（fallback 现有 RSS/JSON），未配置行为不变。
+  - `collector/comments.py::CommentsFetcher`：优先调用 fetcher 自带 `fetch_comments`（Monid），失败 fallback Reddit JSON/curl。
+- **配置**（服务器 /opt/reddit-intel/.env）：
+  - `REDDIT_MONID_API_KEY=<key>`（app.monid.ai 免费注册）
+  - `REDDIT_MONID_PROVIDER=monid`（可选，provider slug 以 monid discover 实测为准）
+- **回归用例**：`tests/test_monid_fetcher.py`（17 项：normalize/请求格式/401/429/成功/fallback/env 切换）。
+- **验证**：全量测试 123 passed。
+- **版本**：v0.4.0

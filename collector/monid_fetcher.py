@@ -1,0 +1,253 @@
+"""Monid 免费 Reddit API 拉取模块（可选数据源后端）。
+
+背景（RGI-0xx）：
+- 服务器数据中心 IP 对 Reddit 公开 JSON 端点长期 403，现有 RSS 端点可用但
+  缺少 score / upvote_ratio / num_comments（热度字段为 0 占位）。
+- Monid（https://monid.ai）提供免费 Reddit 读接口（/free/reddit/*）：
+  - /free/reddit/search            搜索帖子（每次最多 10 帖）
+  - /free/reddit/subreddit-posts   浏览子版块（每次最多 25 帖）
+  - /free/reddit/post              读帖子正文（≤1000 字符）
+  - /free/reddit/comments          读评论（每次最多 25 条）
+  - /free/reddit/user              用户资料
+  免费额度：50 次/小时、200 次/天（社交 API 三平台共享），UTC 0 点重置。
+  返回数据含 score / commentCount 等热度字段，可补齐 RSS 缺失。
+
+设计：
+- 与 RedditFetcher 同构（fetch_new_posts / search_posts / fetch_comments），
+  由 build_fetcher_from_env() 在配置 REDDIT_MONID_API_KEY 时切换。
+- 持有一个 fallback fetcher（现有 RedditFetcher）：Monid 调用失败或额度耗尽时
+  自动降级，不影响现有监控稳定性。
+- API key 从环境变量读取（服务器 .env），不写入代码/仓库。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Dict, List, Optional
+
+import requests
+
+from .reddit_fetcher import RedditFetchError
+
+logger = logging.getLogger(__name__)
+
+MONID_RUN_URL = "https://api.monid.ai/v1/run"
+DEFAULT_PROVIDER = "monid"
+
+
+def _first(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """按顺序取第一个存在的键（兼容不同字段命名）。"""
+    for k in keys:
+        if k in d and d[k] not in (None, ""):
+            return d[k]
+    return default
+
+
+def _strip_t3(post_id: str) -> str:
+    if post_id and post_id.startswith("t3_"):
+        return post_id[len("t3_"):]
+    return post_id
+
+
+def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """把 Monid 返回的帖子 dict 标准化为与 Reddit JSON listing data 兼容的结构。
+
+    兼容多种字段命名（title/postTitle、selftext/content、created_utc/createdAt、
+    score/upvotes、num_comments/commentCount、permalink/url）。
+    """
+    raw = raw or {}
+    # Monid/TikHub 常见包裹：{"post": {...}} 或直接字段
+    if isinstance(raw.get("post"), dict):
+        raw = raw["post"]
+    post_id = _strip_t3(str(_first(raw, "id", "post_id", "postId", default="") or ""))
+    permalink = str(_first(raw, "permalink", "url", default="") or "")
+    if permalink and not permalink.startswith("/") and "reddit.com" not in permalink:
+        permalink = "/" + permalink.lstrip("/")
+    return {
+        "id": post_id,
+        "title": _first(raw, "title", "postTitle", "name", default="") or "",
+        "selftext": _first(
+            raw, "selftext", "body", "content", "text", "markdown",
+            default="",
+        ) or "",
+        "created_utc": _first(
+            raw, "created_utc", "created", "createdAt", "timestamp", default=None,
+        ),
+        "score": _first(raw, "score", "upvotes", "ups", "upvoteCount", default=0) or 0,
+        "upvote_ratio": _first(raw, "upvote_ratio", "upvoteRatio", default=None),
+        "num_comments": _first(
+            raw, "num_comments", "commentCount", "comments", "numComments", default=0,
+        ) or 0,
+        "permalink": permalink,
+        "link_flair_text": _first(raw, "link_flair_text", "flair", "flairText", default=None),
+        "subreddit": _first(raw, "subreddit", "subredditName", default=""),
+        "author": _first(raw, "author", "username", default=""),
+        "raw_json": {"source": "monid", **raw},
+    }
+
+
+class MonidRedditFetcher:
+    """从 Monid 免费 Reddit API 拉取帖子/评论（可选后端，带 fallback）。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        provider: str = DEFAULT_PROVIDER,
+        timeout: int = 30,
+        sleep_seconds: float = 1.0,
+        fallback: Optional[Any] = None,
+        session: Optional[requests.Session] = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError("REDDIT_MONID_API_KEY 不能为空")
+        self.api_key = api_key
+        self.provider = provider
+        self.timeout = timeout
+        self.sleep_seconds = sleep_seconds
+        self.fallback = fallback
+        self._session = session or requests.Session()
+
+    # ---------- 通用调用 ----------
+
+    def _run(self, endpoint: str, input_: Dict[str, Any]) -> Any:
+        """POST /v1/run 调用 Monid 端点，返回解析后的 JSON。"""
+        payload = {
+            "provider": self.provider,
+            "endpoint": endpoint,
+            "input": input_,
+        }
+        try:
+            resp = self._session.post(
+                MONID_RUN_URL,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise RedditFetchError(f"Monid {endpoint} request failed: {exc}") from exc
+        if resp.status_code == 401:
+            raise RedditFetchError(f"Monid {endpoint} 401: API key 无效或已过期")
+        if resp.status_code == 429:
+            raise RedditFetchError(f"Monid {endpoint} 429: 免费额度耗尽（50次/时，200次/天）")
+        if resp.status_code != 200:
+            raise RedditFetchError(
+                f"Monid {endpoint} returned {resp.status_code}: {resp.text[:200]}"
+            )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise RedditFetchError(f"Monid {endpoint} invalid JSON: {exc}") from exc
+
+    @staticmethod
+    def _extract_posts(resp: Any) -> List[Dict[str, Any]]:
+        """从 Monid 响应中提取帖子列表（兼容 data/posts/children/data.posts 等结构）。"""
+        if isinstance(resp, list):
+            return resp
+        if not isinstance(resp, dict):
+            return []
+        for key in ("posts", "results", "items"):
+            v = resp.get(key)
+            if isinstance(v, list):
+                return v
+        data = resp.get("data")
+        if isinstance(data, dict):
+            for key in ("posts", "results", "items", "children"):
+                v = data.get(key)
+                if isinstance(v, list):
+                    return v
+            post = data.get("post")
+            if isinstance(post, dict):
+                return [post]
+        children = resp.get("children")
+        if isinstance(children, list):
+            return [c.get("post", c) if isinstance(c, dict) else c for c in children]
+        return []
+
+    def _throttle(self) -> None:
+        if self.sleep_seconds > 0:
+            time.sleep(self.sleep_seconds)
+
+    # ---------- 与 RedditFetcher 同构的公开接口 ----------
+
+    def fetch_new_posts(
+        self, subreddit: str, limit: int = 25, after: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """浏览 subreddit 帖子（Monid 每次最多 25 帖；limit>25 需分页，暂单次拉取）。"""
+        try:
+            input_ = {"subreddit": subreddit, "sort": "new", "limit": min(limit, 25)}
+            if after:
+                input_["after"] = after
+            resp = self._run("/free/reddit/subreddit-posts", input_)
+            posts = [_normalize_post(p) for p in self._extract_posts(resp)]
+            logger.info("Monid fetched %d posts from r/%s (subreddit-posts)", len(posts), subreddit)
+            self._throttle()
+            return posts
+        except RedditFetchError as exc:
+            if self.fallback is not None:
+                logger.warning("Monid subreddit-posts failed, fallback RSS/JSON: %s", exc)
+                return self.fallback.fetch_new_posts(subreddit, limit=limit, after=after)
+            raise
+
+    def search_posts(
+        self, query: str, subreddit: str, limit: int = 25, sort: str = "new"
+    ) -> List[Dict[str, Any]]:
+        """按关键词搜索帖子（Monid 每次最多 10 帖）。"""
+        try:
+            input_ = {
+                "q": query,
+                "subreddit": subreddit,
+                "sort": sort,
+                "limit": min(limit, 10),
+            }
+            resp = self._run("/free/reddit/search", input_)
+            posts = [_normalize_post(p) for p in self._extract_posts(resp)]
+            logger.info("Monid searched %d posts r/%s q=%r (search)", len(posts), subreddit, query)
+            self._throttle()
+            return posts
+        except RedditFetchError as exc:
+            if self.fallback is not None:
+                logger.warning("Monid search failed, fallback RSS/JSON: %s", exc)
+                return self.fallback.search_posts(query, subreddit, limit=limit, sort=sort)
+            raise
+
+    def fetch_comments(self, post_id: str, limit: int = 25) -> List[Dict[str, Any]]:
+        """按 post_id 拉取评论（Monid 每次最多 25 条）。"""
+        post_id = _strip_t3(str(post_id))
+        try:
+            resp = self._run(
+                "/free/reddit/comments",
+                {"post_id": post_id, "limit": min(limit, 25)},
+            )
+            comments = self._extract_comments(resp)
+            logger.info("Monid fetched %d comments for post %s", len(comments), post_id)
+            self._throttle()
+            return comments
+        except RedditFetchError as exc:
+            if self.fallback is not None and hasattr(self.fallback, "fetch_comments"):
+                logger.warning("Monid comments failed, fallback: %s", exc)
+                from .comments import CommentsFetcher
+
+                return CommentsFetcher(self.fallback).fetch_comments(post_id)
+            raise
+
+    @staticmethod
+    def _extract_comments(resp: Any) -> List[Dict[str, Any]]:
+        """从 Monid 响应中提取评论列表（兼容 comments/items/data.comments 等）。"""
+        if isinstance(resp, list):
+            return resp
+        if not isinstance(resp, dict):
+            return []
+        for key in ("comments", "items", "results"):
+            v = resp.get(key)
+            if isinstance(v, list):
+                return v
+        data = resp.get("data")
+        if isinstance(data, dict):
+            for key in ("comments", "items", "results"):
+                v = data.get(key)
+                if isinstance(v, list):
+                    return v
+        return []

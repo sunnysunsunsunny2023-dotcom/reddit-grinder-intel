@@ -1,0 +1,208 @@
+# -*- coding: utf-8 -*-
+"""Monid 免费 Reddit API 后端单元测试（mock requests，不触真实网络）。"""
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from collector.monid_fetcher import (
+    MONID_RUN_URL,
+    MonidRedditFetcher,
+    _normalize_post,
+)
+from collector.reddit_fetcher import RedditFetchError, build_fetcher_from_env
+
+
+def _mk_fetcher(fallback=None):
+    return MonidRedditFetcher(
+        api_key="test-key", provider="monid", sleep_seconds=0,
+        fallback=fallback,
+    )
+
+
+class TestNormalizePost:
+    def test_monid_style_fields(self):
+        raw = {
+            "id": "t3_1abc",
+            "postTitle": "Hello World",
+            "content": "body text",
+            "score": 42,
+            "commentCount": 7,
+            "permalink": "https://www.reddit.com/r/x/comments/1abc/hello/",
+            "createdAt": "2026-12-01T10:00:00Z",
+            "subredditName": "pourover",
+        }
+        p = _normalize_post(raw)
+        assert p["id"] == "1abc"
+        assert p["title"] == "Hello World"
+        assert p["selftext"] == "body text"
+        assert p["score"] == 42
+        assert p["num_comments"] == 7
+        assert p["created_utc"] == "2026-12-01T10:00:00Z"
+        assert p["subreddit"] == "pourover"
+
+    def test_reddit_style_fields(self):
+        raw = {
+            "id": "1abc",
+            "title": "T",
+            "selftext": "S",
+            "score": 10,
+            "num_comments": 3,
+            "permalink": "/r/pourover/comments/1abc/t/",
+            "created_utc": 1700000000,
+        }
+        p = _normalize_post(raw)
+        assert p["id"] == "1abc"
+        assert p["created_utc"] == 1700000000
+        assert p["permalink"] == "/r/pourover/comments/1abc/t/"
+
+    def test_wrapped_post_object(self):
+        p = _normalize_post({"post": {"id": "t3_9", "title": "W", "score": 5}})
+        assert p["id"] == "9"
+        assert p["title"] == "W"
+
+    def test_empty(self):
+        p = _normalize_post({})
+        assert p["id"] == ""
+        assert p["score"] == 0
+
+
+class TestRun:
+    def test_request_shape(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"posts": []}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            f._run("/free/reddit/search", {"q": "geimori"})
+        m.assert_called_once_with(
+            MONID_RUN_URL,
+            json={"provider": "monid", "endpoint": "/free/reddit/search", "input": {"q": "geimori"}},
+            headers={"Authorization": "Bearer test-key", "Content-Type": "application/json"},
+            timeout=30,
+        )
+
+    def test_401(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 401
+        with patch.object(f._session, "post", return_value=resp):
+            with pytest.raises(RedditFetchError, match="401"):
+                f._run("/free/reddit/search", {})
+
+    def test_429(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 429
+        with patch.object(f._session, "post", return_value=resp):
+            with pytest.raises(RedditFetchError, match="429"):
+                f._run("/free/reddit/search", {})
+
+
+class TestFetchNewPosts:
+    def test_success(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "posts": [
+                {"id": "t3_aa", "title": "P1", "score": 9, "commentCount": 2},
+                {"id": "t3_bb", "title": "P2", "score": 1},
+            ]
+        }
+        with patch.object(f._session, "post", return_value=resp) as m:
+            posts = f.fetch_new_posts("pourover", limit=25)
+        assert len(posts) == 2
+        assert posts[0]["id"] == "aa"
+        assert posts[0]["score"] == 9
+        body = m.call_args.kwargs["json"]
+        assert body["endpoint"] == "/free/reddit/subreddit-posts"
+        assert body["input"]["subreddit"] == "pourover"
+        assert body["input"]["limit"] == 25
+
+    def test_limit_capped_at_25(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"posts": []}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            f.fetch_new_posts("pourover", limit=100)
+        assert m.call_args.kwargs["json"]["input"]["limit"] == 25
+
+    def test_fallback_on_error(self):
+        fallback = MagicMock()
+        fallback.fetch_new_posts.return_value = [{"id": "r1"}]
+        f = _mk_fetcher(fallback=fallback)
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.text = "boom"
+        with patch.object(f._session, "post", return_value=resp):
+            posts = f.fetch_new_posts("pourover")
+        assert posts == [{"id": "r1"}]
+        fallback.fetch_new_posts.assert_called_once()
+
+
+class TestSearchPosts:
+    def test_success(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"results": [{"id": "t3_c", "title": "S1", "score": 3}]}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            posts = f.search_posts("geimori OR gu64", "pourover")
+        assert posts[0]["id"] == "c"
+        assert m.call_args.kwargs["json"]["endpoint"] == "/free/reddit/search"
+        assert m.call_args.kwargs["json"]["input"]["q"] == "geimori OR gu64"
+
+    def test_fallback(self):
+        fallback = MagicMock()
+        fallback.search_posts.return_value = [{"id": "r2"}]
+        f = _mk_fetcher(fallback=fallback)
+        resp = MagicMock()
+        resp.status_code = 401
+        with patch.object(f._session, "post", return_value=resp):
+            posts = f.search_posts("q", "pourover", sort="new")
+        assert posts == [{"id": "r2"}]
+
+
+class TestFetchComments:
+    def test_success(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"comments": [{"id": "t1_x", "body": "hi"}]}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            rows = f.fetch_comments("t3_1abc")
+        assert rows == [{"id": "t1_x", "body": "hi"}]
+        assert m.call_args.kwargs["json"]["input"]["post_id"] == "1abc"
+
+    def test_strips_t3(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"comments": []}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            f.fetch_comments("1abc")
+        assert m.call_args.kwargs["json"]["input"]["post_id"] == "1abc"
+
+
+class TestBuildFromEnv:
+    def test_monid_when_key_set(self):
+        with patch.dict("os.environ", {"REDDIT_MONID_API_KEY": "k123"}, clear=False):
+            f = build_fetcher_from_env()
+        assert isinstance(f, MonidRedditFetcher)
+        assert f.fallback is not None
+
+    def test_legacy_when_no_key(self):
+        with patch.dict("os.environ", {}, clear=True):
+            from collector.reddit_fetcher import RedditFetcher
+
+            f = build_fetcher_from_env()
+        assert isinstance(f, RedditFetcher)
+
+    def test_fallback_to_legacy_on_bad_key(self):
+        # key 为空格时视为未配置
+        with patch.dict("os.environ", {"REDDIT_MONID_API_KEY": "   "}, clear=True):
+            from collector.reddit_fetcher import RedditFetcher
+
+            f = build_fetcher_from_env()
+        assert isinstance(f, RedditFetcher)

@@ -26,8 +26,9 @@ class CommentsFetcher:
     def fetch_comments(self, post_id: str, limit_threads: int = 200) -> List[Dict[str, Any]]:
         """拉取一个帖子的评论并标准化。
 
-        服务器数据中心 IP 上 Reddit JSON 端点常 403（与 RSS 同样策略）：
-        先试 requests，非 200/403 时 fallback 到 curl 拉取同一 URL。
+        优先使用 fetcher 自带的 fetch_comments（如 Monid 后端，避免 Reddit
+        数据中心 IP 403/限速）；否则走 Reddit JSON 端点（先 requests，
+        非 200/403 时 fallback 到 curl）。
 
         Args:
             post_id: Reddit 帖子 base36 id。
@@ -36,6 +37,11 @@ class CommentsFetcher:
         Returns:
             可入库的 reddit_comments 行列表（可能为空）。
         """
+        if hasattr(self._fetcher, "fetch_comments"):
+            try:
+                return self._fetcher.fetch_comments(post_id, limit=limit_threads)
+            except RedditFetchError as exc:
+                logger.warning("fetcher.fetch_comments failed %s, fallback reddit JSON: %s", post_id, exc)
         url = COMMENTS_BASE.format(post_id=post_id)
         payload: Any = None
         try:

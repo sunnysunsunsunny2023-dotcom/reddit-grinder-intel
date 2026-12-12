@@ -420,8 +420,33 @@ class RedditFetcher:
 
 
 def build_fetcher_from_env() -> RedditFetcher:
-    """从环境变量构建 fetcher（供 scheduler 使用）。"""
+    """从环境变量构建 fetcher（供 scheduler 使用）。
+
+    配置 REDDIT_MONID_API_KEY 时优先使用 Monid 免费 Reddit API 后端
+    （带 score/commentCount 热度字段），失败自动 fallback 现有 RSS/JSON；
+    未配置时行为不变（RSS/JSON）。
+    """
     import os
+
+    monid_key = os.environ.get("REDDIT_MONID_API_KEY", "").strip()
+    if monid_key:
+        try:
+            from .monid_fetcher import MonidRedditFetcher
+
+            ua = os.environ.get("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
+            sleep_s = float(os.environ.get("REDDIT_SLEEP_SECONDS", "2.0"))
+            prefer_rss = os.environ.get("REDDIT_PREFER_RSS", "").strip().lower() in ("1", "true", "yes")
+            provider = os.environ.get("REDDIT_MONID_PROVIDER", "").strip() or "monid"
+            fallback = RedditFetcher(
+                user_agent=ua, sleep_seconds=sleep_s, prefer_rss=prefer_rss
+            )
+            logger.info("REDDIT_MONID_API_KEY 已配置，使用 Monid Reddit 后端（fallback RSS/JSON）")
+            return MonidRedditFetcher(
+                api_key=monid_key, provider=provider,
+                sleep_seconds=1.0, fallback=fallback,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Monid fetcher 初始化失败，回退 RSS/JSON: %s", exc)
 
     ua = os.environ.get("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
     sleep_s = float(os.environ.get("REDDIT_SLEEP_SECONDS", "2.0"))
