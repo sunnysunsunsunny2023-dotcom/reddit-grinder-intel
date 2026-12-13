@@ -233,3 +233,10 @@
 - **回归用例**：`tests/test_monid_fetcher.py`（17 项：normalize/请求格式/401/429/成功/fallback/env 切换）。
 - **验证**：全量测试 123 passed。
 - **版本**：v0.4.0
+
+### RGI-018 修复记录（2026-12-13 实弹验证）
+
+- **v0.4.1（provider+嵌套 input）**：Monid discover 实测正确 provider 为 `sft`（Simple Free Tools，非 `monid`）；`DEFAULT_PROVIDER="sft"`、`build_fetcher_from_env` 兜底 `"sft"`；`/v1/run` 的 input 必须嵌套 `{"body":{...},"queryParams":{},"pathParams":{}}`（平铺被忽略返回空）；响应在 `output.posts`，字段为 `likes`/`postedAt`/`author`(dict{handle})/`text`/`url`；移除不支持的 `after` 分页（sft schema `additionalProperties:false`）；GitHub Secret `REDDIT_MONID_API_KEY` 创建 + deploy.yml .env 模板补两行（防部署抹 key）。
+- **v0.4.2（created_utc NOT NULL 修复）**：Monid `postedAt` 为 ISO 字符串（如 `2026-12-13T07:05:24.000Z`），scheduler 下游 `parse_post._epoch_to_utc` 只认 epoch 秒，透传导致 `created_utc=None` → `sqlite3.IntegrityError: NOT NULL constraint failed: reddit_posts.created_utc`。`_normalize_post` 新增 `_iso_to_epoch` 统一转 epoch 秒（与 Reddit JSON 同构），补端到端回归测试。
+- **v0.4.3（search/comments 参数对齐 + 评论归一化）**：sft `/free/reddit/search` 只接受 `query/limit/postedWithin`（传 `q/subreddit/sort` 会 400），且为全局搜索（跨版结果由 scheduler `monitored_subreddits` 白名单过滤）；`/free/reddit/comments` 只接受 `post`(URL 或 id)/`limit`（传 `post_id` 会 400），返回 `id/author/text/likes/replies/postedAt/parentId/depth`，新增 `_normalize_comment` 映射为 `reddit_comments` 行；`CommentsFetcher` curl fallback 增加 `_curl_get_text` 存在性保护（Monid fetcher 无此方法，否则 AttributeError）。
+- **验证**：v0.4.3 CI 完整验证通过——Monid fetched 10 posts(r/pourover) + 10 posts(r/espresso)、comments 29 条入库、`Total new posts inserted: 11`、reddit_posts 5019/reddit_comments 29、analysis-batch batch_id=78 返回 21 帖；本地 131/131 测试通过。
