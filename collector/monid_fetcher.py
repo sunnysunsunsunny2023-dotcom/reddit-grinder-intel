@@ -51,6 +51,36 @@ def _strip_t3(post_id: str) -> str:
     return post_id
 
 
+def _iso_to_epoch(v: Any) -> Any:
+    """把时间值归一为 epoch 秒（与 Reddit JSON created_utc 同构）。
+
+    Monid sft 返回 postedAt/createdAt 为 ISO 字符串（如
+    "2026-12-13T07:05:24.000Z"），而 scheduler 下游 parse_post 的
+    _epoch_to_utc 只认 epoch 秒，直接透传 ISO 会导致 created_utc=None、
+    NOT NULL 约束失败（2026-12-13 CI 实测）。epoch 数字/纯数字字符串原样保留。
+    """
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        if s.replace(".", "", 1).isdigit():
+            return int(float(s))
+        try:
+            import datetime as _dt
+
+            return int(
+                _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+                .timestamp()
+            )
+        except ValueError:
+            return None
+    return v
+
+
 def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
     """把 Monid 返回的帖子 dict 标准化为与 Reddit JSON listing data 兼容的结构。
 
@@ -76,9 +106,11 @@ def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
             raw, "selftext", "body", "content", "text", "markdown",
             default="",
         ) or "",
-        "created_utc": _first(
-            raw, "created_utc", "created", "createdAt", "postedAt", "timestamp",
-            default=None,
+        "created_utc": _iso_to_epoch(
+            _first(
+                raw, "created_utc", "created", "createdAt", "postedAt", "timestamp",
+                default=None,
+            ),
         ),
         "score": _first(
             raw, "score", "upvotes", "ups", "upvoteCount", "likes", default=0,

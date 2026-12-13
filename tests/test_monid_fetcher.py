@@ -37,7 +37,7 @@ class TestNormalizePost:
         assert p["selftext"] == "body text"
         assert p["score"] == 42
         assert p["num_comments"] == 7
-        assert p["created_utc"] == "2026-12-01T10:00:00Z"
+        assert p["created_utc"] == 1796119200  # 2026-12-01T10:00:00Z → epoch
         assert p["subreddit"] == "pourover"
 
     def test_sft_style_fields(self):
@@ -58,7 +58,7 @@ class TestNormalizePost:
         assert p["id"] == "1yjove7"
         assert p["score"] == 2
         assert p["num_comments"] == 0
-        assert p["created_utc"] == "2026-12-13T07:05:24.000Z"
+        assert p["created_utc"] == 1797145524  # 2026-12-13T07:05:24.000Z → epoch
         assert p["author"] == "coffee_addict-12"
         # Monid sft 返回完整 URL（含 reddit.com），代码保留原样供下游直接使用
         assert p["permalink"] == "https://www.reddit.com/r/pourover/comments/1yjove7/solo/"
@@ -83,6 +83,24 @@ class TestNormalizePost:
         p = _normalize_post({"post": {"id": "t3_9", "title": "W", "score": 5}})
         assert p["id"] == "9"
         assert p["title"] == "W"
+
+    def test_iso_time_to_epoch_for_downstream(self):
+        # 2026-12-13 CI 实测：Monid postedAt 为 ISO 字符串，透传会导致
+        # scheduler.parse_post(_epoch_to_utc) 返回 None → NOT NULL 失败。
+        # _normalize_post 必须把时间归一为 epoch 秒。
+        raw = {
+            "id": "1yjove7",
+            "title": "T",
+            "postedAt": "2026-12-13T07:05:24.000Z",
+        }
+        p = _normalize_post(raw)
+        assert p["created_utc"] == 1797145524
+        # parse_post 下游能正确转回 UTC 文本
+        from collector.parser import parse_post
+
+        row = parse_post(p, "pourover")
+        assert row["created_utc"] is not None
+        assert row["created_utc"].startswith("2026-12-13T07:05:24")
 
     def test_empty(self):
         p = _normalize_post({})
