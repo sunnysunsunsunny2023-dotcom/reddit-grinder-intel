@@ -32,7 +32,9 @@ from .reddit_fetcher import RedditFetchError
 logger = logging.getLogger(__name__)
 
 MONID_RUN_URL = "https://api.monid.ai/v1/run"
-DEFAULT_PROVIDER = "monid"
+# provider slug 必须与 discover 返回一致（2026-12-13 实测确认：免费 Reddit 端点
+# 挂在 sft / Simple Free Tools 下，不是 "monid"）
+DEFAULT_PROVIDER = "sft"
 
 
 def _first(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
@@ -63,6 +65,10 @@ def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
     permalink = str(_first(raw, "permalink", "url", default="") or "")
     if permalink and not permalink.startswith("/") and "reddit.com" not in permalink:
         permalink = "/" + permalink.lstrip("/")
+    # author 可能是字符串（Reddit JSON）或对象 {"handle": "...", "displayName": ...}（Monid sft）
+    author = _first(raw, "author", "username", default="") or ""
+    if isinstance(author, dict):
+        author = author.get("handle") or author.get("displayName") or ""
     return {
         "id": post_id,
         "title": _first(raw, "title", "postTitle", "name", default="") or "",
@@ -71,9 +77,12 @@ def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
             default="",
         ) or "",
         "created_utc": _first(
-            raw, "created_utc", "created", "createdAt", "timestamp", default=None,
+            raw, "created_utc", "created", "createdAt", "postedAt", "timestamp",
+            default=None,
         ),
-        "score": _first(raw, "score", "upvotes", "ups", "upvoteCount", default=0) or 0,
+        "score": _first(
+            raw, "score", "upvotes", "ups", "upvoteCount", "likes", default=0,
+        ) or 0,
         "upvote_ratio": _first(raw, "upvote_ratio", "upvoteRatio", default=None),
         "num_comments": _first(
             raw, "num_comments", "commentCount", "comments", "numComments", default=0,
@@ -81,7 +90,7 @@ def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
         "permalink": permalink,
         "link_flair_text": _first(raw, "link_flair_text", "flair", "flairText", default=None),
         "subreddit": _first(raw, "subreddit", "subredditName", default=""),
-        "author": _first(raw, "author", "username", default=""),
+        "author": author,
         "raw_json": {"source": "monid", **raw},
     }
 
@@ -110,11 +119,19 @@ class MonidRedditFetcher:
     # ---------- 通用调用 ----------
 
     def _run(self, endpoint: str, input_: Dict[str, Any]) -> Any:
-        """POST /v1/run 调用 Monid 端点，返回解析后的 JSON。"""
+        """POST /v1/run 调用 Monid 端点，返回解析后的 JSON。
+
+        Monid /v1/run 要求 input 嵌套在 body/queryParams/pathParams 中
+        （2026-12-13 实测确认：平铺字段会被忽略，返回空结果）。
+        """
         payload = {
             "provider": self.provider,
             "endpoint": endpoint,
-            "input": input_,
+            "input": {
+                "body": input_,
+                "queryParams": {},
+                "pathParams": {},
+            },
         }
         try:
             resp = self._session.post(
@@ -143,11 +160,21 @@ class MonidRedditFetcher:
 
     @staticmethod
     def _extract_posts(resp: Any) -> List[Dict[str, Any]]:
-        """从 Monid 响应中提取帖子列表（兼容 data/posts/children/data.posts 等结构）。"""
+        """从 Monid 响应中提取帖子列表（兼容 output.posts/data.posts/children 等结构）。"""
         if isinstance(resp, list):
             return resp
         if not isinstance(resp, dict):
             return []
+        # /v1/run 统一包裹：{"status":"COMPLETED","output":{...}}
+        output = resp.get("output")
+        if isinstance(output, dict):
+            for key in ("posts", "results", "items", "children"):
+                v = output.get(key)
+                if isinstance(v, list):
+                    return v
+            post = output.get("post")
+            if isinstance(post, dict):
+                return [post]
         for key in ("posts", "results", "items"):
             v = resp.get(key)
             if isinstance(v, list):
@@ -235,11 +262,18 @@ class MonidRedditFetcher:
 
     @staticmethod
     def _extract_comments(resp: Any) -> List[Dict[str, Any]]:
-        """从 Monid 响应中提取评论列表（兼容 comments/items/data.comments 等）。"""
+        """从 Monid 响应中提取评论列表（兼容 output.comments/comments/items/data.comments 等）。"""
         if isinstance(resp, list):
             return resp
         if not isinstance(resp, dict):
             return []
+        # /v1/run 统一包裹：{"status":"COMPLETED","output":{...}}
+        output = resp.get("output")
+        if isinstance(output, dict):
+            for key in ("comments", "items", "results"):
+                v = output.get(key)
+                if isinstance(v, list):
+                    return v
         for key in ("comments", "items", "results"):
             v = resp.get(key)
             if isinstance(v, list):

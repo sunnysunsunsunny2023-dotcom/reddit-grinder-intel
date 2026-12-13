@@ -14,7 +14,7 @@ from collector.reddit_fetcher import RedditFetchError, build_fetcher_from_env
 
 def _mk_fetcher(fallback=None):
     return MonidRedditFetcher(
-        api_key="test-key", provider="monid", sleep_seconds=0,
+        api_key="test-key", provider="sft", sleep_seconds=0,
         fallback=fallback,
     )
 
@@ -39,6 +39,30 @@ class TestNormalizePost:
         assert p["num_comments"] == 7
         assert p["created_utc"] == "2026-12-01T10:00:00Z"
         assert p["subreddit"] == "pourover"
+
+    def test_sft_style_fields(self):
+        # 2026-12-13 实测 sft /free/reddit/subreddit-posts 响应结构
+        raw = {
+            "id": "1yjove7",
+            "url": "https://www.reddit.com/r/pourover/comments/1yjove7/solo/",
+            "author": {"handle": "coffee_addict-12", "displayName": None},
+            "title": "Solo Brewer has a Built in MeloDrip holder?",
+            "subreddit": "pourover",
+            "text": "body text",
+            "likes": 2,
+            "comments": 0,
+            "postedAt": "2026-12-13T07:05:24.000Z",
+            "thumbnailUrl": None,
+        }
+        p = _normalize_post(raw)
+        assert p["id"] == "1yjove7"
+        assert p["score"] == 2
+        assert p["num_comments"] == 0
+        assert p["created_utc"] == "2026-12-13T07:05:24.000Z"
+        assert p["author"] == "coffee_addict-12"
+        # Monid sft 返回完整 URL（含 reddit.com），代码保留原样供下游直接使用
+        assert p["permalink"] == "https://www.reddit.com/r/pourover/comments/1yjove7/solo/"
+        assert p["selftext"] == "body text"
 
     def test_reddit_style_fields(self):
         raw = {
@@ -71,12 +95,20 @@ class TestRun:
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"posts": []}
+        resp.json.return_value = {"output": {"posts": []}}
         with patch.object(f._session, "post", return_value=resp) as m:
             f._run("/free/reddit/search", {"q": "geimori"})
         m.assert_called_once_with(
             MONID_RUN_URL,
-            json={"provider": "monid", "endpoint": "/free/reddit/search", "input": {"q": "geimori"}},
+            json={
+                "provider": "sft",
+                "endpoint": "/free/reddit/search",
+                "input": {
+                    "body": {"q": "geimori"},
+                    "queryParams": {},
+                    "pathParams": {},
+                },
+            },
             headers={"Authorization": "Bearer test-key", "Content-Type": "application/json"},
             timeout=30,
         )
@@ -104,10 +136,14 @@ class TestFetchNewPosts:
         resp = MagicMock()
         resp.status_code = 200
         resp.json.return_value = {
-            "posts": [
-                {"id": "t3_aa", "title": "P1", "score": 9, "commentCount": 2},
-                {"id": "t3_bb", "title": "P2", "score": 1},
-            ]
+            "status": "COMPLETED",
+            "output": {
+                "subreddit": "pourover",
+                "posts": [
+                    {"id": "t3_aa", "title": "P1", "likes": 9, "comments": 2},
+                    {"id": "t3_bb", "title": "P2", "likes": 1},
+                ],
+            },
         }
         with patch.object(f._session, "post", return_value=resp) as m:
             posts = f.fetch_new_posts("pourover", limit=25)
@@ -116,17 +152,17 @@ class TestFetchNewPosts:
         assert posts[0]["score"] == 9
         body = m.call_args.kwargs["json"]
         assert body["endpoint"] == "/free/reddit/subreddit-posts"
-        assert body["input"]["subreddit"] == "pourover"
-        assert body["input"]["limit"] == 25
+        assert body["input"]["body"]["subreddit"] == "pourover"
+        assert body["input"]["body"]["limit"] == 25
 
     def test_limit_capped_at_25(self):
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"posts": []}
+        resp.json.return_value = {"output": {"posts": []}}
         with patch.object(f._session, "post", return_value=resp) as m:
             f.fetch_new_posts("pourover", limit=100)
-        assert m.call_args.kwargs["json"]["input"]["limit"] == 25
+        assert m.call_args.kwargs["json"]["input"]["body"]["limit"] == 25
 
     def test_fallback_on_error(self):
         fallback = MagicMock()
@@ -146,12 +182,12 @@ class TestSearchPosts:
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"results": [{"id": "t3_c", "title": "S1", "score": 3}]}
+        resp.json.return_value = {"output": {"results": [{"id": "t3_c", "title": "S1", "likes": 3}]}}
         with patch.object(f._session, "post", return_value=resp) as m:
             posts = f.search_posts("geimori OR gu64", "pourover")
         assert posts[0]["id"] == "c"
         assert m.call_args.kwargs["json"]["endpoint"] == "/free/reddit/search"
-        assert m.call_args.kwargs["json"]["input"]["q"] == "geimori OR gu64"
+        assert m.call_args.kwargs["json"]["input"]["body"]["q"] == "geimori OR gu64"
 
     def test_fallback(self):
         fallback = MagicMock()
@@ -169,20 +205,20 @@ class TestFetchComments:
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"comments": [{"id": "t1_x", "body": "hi"}]}
+        resp.json.return_value = {"output": {"comments": [{"id": "t1_x", "body": "hi"}]}}
         with patch.object(f._session, "post", return_value=resp) as m:
             rows = f.fetch_comments("t3_1abc")
         assert rows == [{"id": "t1_x", "body": "hi"}]
-        assert m.call_args.kwargs["json"]["input"]["post_id"] == "1abc"
+        assert m.call_args.kwargs["json"]["input"]["body"]["post_id"] == "1abc"
 
     def test_strips_t3(self):
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"comments": []}
+        resp.json.return_value = {"output": {"comments": []}}
         with patch.object(f._session, "post", return_value=resp) as m:
             f.fetch_comments("1abc")
-        assert m.call_args.kwargs["json"]["input"]["post_id"] == "1abc"
+        assert m.call_args.kwargs["json"]["input"]["body"]["post_id"] == "1abc"
 
 
 class TestBuildFromEnv:

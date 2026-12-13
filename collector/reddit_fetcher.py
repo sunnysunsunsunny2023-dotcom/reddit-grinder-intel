@@ -436,7 +436,7 @@ def build_fetcher_from_env() -> RedditFetcher:
             ua = os.environ.get("REDDIT_USER_AGENT", "").strip() or DEFAULT_USER_AGENT
             sleep_s = float(os.environ.get("REDDIT_SLEEP_SECONDS", "2.0"))
             prefer_rss = os.environ.get("REDDIT_PREFER_RSS", "").strip().lower() in ("1", "true", "yes")
-            provider = os.environ.get("REDDIT_MONID_PROVIDER", "").strip() or "monid"
+            provider = os.environ.get("REDDIT_MONID_PROVIDER", "").strip() or "sft"
             fallback = RedditFetcher(
                 user_agent=ua, sleep_seconds=sleep_s, prefer_rss=prefer_rss
             )
