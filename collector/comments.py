@@ -59,6 +59,9 @@ class CommentsFetcher:
         else:
             # JSON 端点 403（数据中心 IP 常见）→ curl 拉取
             logger.warning("Comments JSON %s -> %s; fallback curl", url, resp.status_code)
+            if not hasattr(self._fetcher, "_curl_get_text"):
+                logger.warning("Comments curl fallback unavailable (fetcher=%s)", type(self._fetcher).__name__)
+                return []
             try:
                 status, body = self._fetcher._curl_get_text(
                     f"{url}?limit={limit_threads}"

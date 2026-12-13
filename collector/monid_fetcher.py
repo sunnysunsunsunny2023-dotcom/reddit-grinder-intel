@@ -127,6 +127,33 @@ def _normalize_post(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _normalize_comment(raw: Dict[str, Any], post_id: str) -> Dict[str, Any]:
+    """把 Monid 返回的评论 dict 标准化为 reddit_comments 行结构。
+
+    sft /free/reddit/comments 返回字段（2026-12-13 实测）：
+    id/author/text/likes/replies/postedAt/parentId/depth。
+    """
+    raw = raw or {}
+    comment_id = str(_first(raw, "id", "comment_id", default="") or "")
+    author = _first(raw, "author", "username", default="") or ""
+    if isinstance(author, dict):
+        author = author.get("handle") or author.get("displayName") or ""
+    return {
+        "comment_id": comment_id,
+        "post_id": post_id,
+        "body": _first(raw, "text", "body", "content", "markdown", default="") or "",
+        "score": _first(raw, "likes", "score", "upvotes", "ups", default=0) or 0,
+        "created_utc": _iso_to_epoch(
+            _first(
+                raw, "postedAt", "created_utc", "created", "createdAt", "timestamp",
+                default=None,
+            ),
+        ),
+        "depth": _first(raw, "depth", "level", default=0) or 0,
+        "raw_json": {"source": "monid", **raw},
+    }
+
+
 class MonidRedditFetcher:
     """从 Monid 免费 Reddit API 拉取帖子/评论（可选后端，带 fallback）。"""
 
@@ -253,12 +280,16 @@ class MonidRedditFetcher:
     def search_posts(
         self, query: str, subreddit: str, limit: int = 25, sort: str = "new"
     ) -> List[Dict[str, Any]]:
-        """按关键词搜索帖子（Monid 每次最多 10 帖）。"""
+        """按关键词搜索帖子（Monid 每次最多 10 帖）。
+
+        注意：sft /free/reddit/search 只接受 query/limit/postedWithin
+        （2026-12-13 inspect 实测：传 q/subreddit/sort 会 400），
+        且为全局搜索不限定 subreddit；跨版结果由 scheduler 的
+        monitored_subreddits 白名单过滤。
+        """
         try:
             input_ = {
-                "q": query,
-                "subreddit": subreddit,
-                "sort": sort,
+                "query": query,
                 "limit": min(limit, 10),
             }
             resp = self._run("/free/reddit/search", input_)
@@ -273,14 +304,23 @@ class MonidRedditFetcher:
             raise
 
     def fetch_comments(self, post_id: str, limit: int = 25) -> List[Dict[str, Any]]:
-        """按 post_id 拉取评论（Monid 每次最多 25 条）。"""
+        """按 post_id 拉取评论（Monid 每次最多 25 条），返回可入库行。
+
+        注意：sft /free/reddit/comments 只接受 post（URL 或 id）/limit
+        （2026-12-13 inspect 实测：传 post_id 会 400），返回字段为
+        id/author/text/likes/replies/postedAt/parentId/depth，需
+        _normalize_comment 映射为 reddit_comments 行结构。
+        """
         post_id = _strip_t3(str(post_id))
         try:
             resp = self._run(
                 "/free/reddit/comments",
-                {"post_id": post_id, "limit": min(limit, 25)},
+                {"post": post_id, "limit": min(limit, 25)},
             )
-            comments = self._extract_comments(resp)
+            comments = [
+                _normalize_comment(c, post_id)
+                for c in self._extract_comments(resp)
+            ]
             logger.info("Monid fetched %d comments for post %s", len(comments), post_id)
             self._throttle()
             return comments

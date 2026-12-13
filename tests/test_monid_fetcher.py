@@ -7,6 +7,7 @@ import pytest
 from collector.monid_fetcher import (
     MONID_RUN_URL,
     MonidRedditFetcher,
+    _normalize_comment,
     _normalize_post,
 )
 from collector.reddit_fetcher import RedditFetchError, build_fetcher_from_env
@@ -108,6 +109,42 @@ class TestNormalizePost:
         assert p["score"] == 0
 
 
+class TestNormalizeComment:
+    def test_sft_style(self):
+        # 2026-12-13 实测 sft /free/reddit/comments 响应结构
+        raw = {
+            "author": "HenrJackyson",
+            "depth": 0,
+            "id": "19u1qlkp2lkud",
+            "likes": 7,
+            "parentId": None,
+            "postedAt": "2026-12-13T06:21:24.000Z",
+            "replies": 1,
+            "text": "Mabo Coffee, La Cabra",
+        }
+        row = _normalize_comment(raw, "1yjo0a9")
+        assert row["comment_id"] == "19u1qlkp2lkud"
+        assert row["post_id"] == "1yjo0a9"
+        assert row["body"] == "Mabo Coffee, La Cabra"
+        assert row["score"] == 7
+        assert row["created_utc"] == 1797142884
+        assert row["depth"] == 0
+
+    def test_author_dict(self):
+        row = _normalize_comment(
+            {"id": "c1", "author": {"handle": "u2", "displayName": "U2"},
+             "text": "x", "postedAt": "2026-12-13T07:05:24.000Z"}, "p1")
+        # author 不单独入库（reddit_comments 无 author 列），保留在 raw_json
+        assert row["comment_id"] == "c1"
+        assert row["raw_json"]["author"]["handle"] == "u2"
+
+    def test_empty(self):
+        row = _normalize_comment({}, "p1")
+        assert row["comment_id"] == ""
+        assert row["body"] == ""
+        assert row["score"] == 0
+
+
 class TestRun:
     def test_request_shape(self):
         f = _mk_fetcher()
@@ -205,7 +242,19 @@ class TestSearchPosts:
             posts = f.search_posts("geimori OR gu64", "pourover")
         assert posts[0]["id"] == "c"
         assert m.call_args.kwargs["json"]["endpoint"] == "/free/reddit/search"
-        assert m.call_args.kwargs["json"]["input"]["body"]["q"] == "geimori OR gu64"
+        # sft search 只接受 query/limit/postedWithin（2026-12-13 inspect 实测）
+        assert m.call_args.kwargs["json"]["input"]["body"]["query"] == "geimori OR gu64"
+        assert "subreddit" not in m.call_args.kwargs["json"]["input"]["body"]
+        assert "sort" not in m.call_args.kwargs["json"]["input"]["body"]
+
+    def test_limit_capped_at_10(self):
+        f = _mk_fetcher()
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"output": {"results": []}}
+        with patch.object(f._session, "post", return_value=resp) as m:
+            f.search_posts("q", "pourover", limit=100)
+        assert m.call_args.kwargs["json"]["input"]["body"]["limit"] == 10
 
     def test_fallback(self):
         fallback = MagicMock()
@@ -223,11 +272,23 @@ class TestFetchComments:
         f = _mk_fetcher()
         resp = MagicMock()
         resp.status_code = 200
-        resp.json.return_value = {"output": {"comments": [{"id": "t1_x", "body": "hi"}]}}
+        resp.json.return_value = {
+            "output": {"comments": [
+                {"id": "t1_x", "author": "u1", "text": "hi", "likes": 3,
+                 "postedAt": "2026-12-13T06:21:24.000Z", "depth": 0},
+            ]},
+        }
         with patch.object(f._session, "post", return_value=resp) as m:
             rows = f.fetch_comments("t3_1abc")
-        assert rows == [{"id": "t1_x", "body": "hi"}]
-        assert m.call_args.kwargs["json"]["input"]["body"]["post_id"] == "1abc"
+        assert rows[0]["comment_id"] == "t1_x"
+        assert rows[0]["post_id"] == "1abc"
+        assert rows[0]["body"] == "hi"
+        assert rows[0]["score"] == 3
+        assert rows[0]["created_utc"] == 1797142884  # 2026-12-13T06:21:24.000Z
+        assert rows[0]["depth"] == 0
+        # sft comments 只接受 post（URL 或 id）/limit（2026-12-13 inspect 实测）
+        assert m.call_args.kwargs["json"]["input"]["body"]["post"] == "1abc"
+        assert "post_id" not in m.call_args.kwargs["json"]["input"]["body"]
 
     def test_strips_t3(self):
         f = _mk_fetcher()
@@ -236,7 +297,7 @@ class TestFetchComments:
         resp.json.return_value = {"output": {"comments": []}}
         with patch.object(f._session, "post", return_value=resp) as m:
             f.fetch_comments("1abc")
-        assert m.call_args.kwargs["json"]["input"]["body"]["post_id"] == "1abc"
+        assert m.call_args.kwargs["json"]["input"]["body"]["post"] == "1abc"
 
 
 class TestBuildFromEnv:
